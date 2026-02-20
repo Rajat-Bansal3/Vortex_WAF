@@ -1,0 +1,184 @@
+mod ffi;
+mod proxy;
+use crate::proxy::AppState;
+use bytes::BytesMut;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::header::{COOKIE, HOST, REFERER, USER_AGENT};
+use hyper::{
+    HeaderMap, Request, Response,
+    body::Incoming,
+    header::{CONNECTION, HeaderName, HeaderValue},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper::{Method, StatusCode};
+use hyper_util::rt::TokioIo;
+use std::sync::atomic::Ordering;
+use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use tokio::net::TcpListener;
+use tokio::time::{Duration, timeout};
+
+type GenericError = Box<dyn std::error::Error + Send + Sync>;
+
+fn hop_by_hop_header_remover(
+    mut headers: HeaderMap<HeaderValue>,
+    hop_list: &HashSet<HeaderName>,
+) -> HeaderMap<HeaderValue> {
+    if let Some(connection) = headers.clone().get(CONNECTION) {
+        if let Ok(conn) = connection.to_str() {
+            for token in conn.split(',') {
+                if let Ok(name) = HeaderName::from_bytes(token.trim().as_bytes()) {
+                    headers.remove(name);
+                }
+            }
+        }
+    }
+
+    headers.remove(CONNECTION);
+    headers.remove(HOST);
+    for i in hop_list {
+        headers.remove(i);
+    }
+    headers
+}
+
+fn to_box_body<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
+    Full::new(chunk.into())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn aho_scan<T: Into<BytesMut>>(state: &Arc<AppState>, pattern: T) -> bool {
+    state.scanner.find_iter(&pattern.into()).next().is_some()
+}
+
+async fn proxy_handler(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Result<Response<BoxBody<Bytes, hyper::Error>>, GenericError> {
+    if !state.is_backend_up.load(Ordering::Relaxed) {
+        return Ok(Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(to_box_body("Backend is currently undergoing maintenance."))?);
+    }
+    let (parts, body_stream) = req.into_parts();
+    let raw_body = body_stream.collect().await?.to_bytes();
+    let target = format!(
+        "{}{}",
+        &state.target_url,
+        parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("")
+    );
+    let mut builder = Request::builder().method(parts.method).uri(target.clone());
+    let mut body_url_buffer = BytesMut::new();
+    let mut cookie_buffer = BytesMut::new();
+    let decoded_target = urlencoding::decode(&target).unwrap_or_else(|_| target.as_str().into());
+    body_url_buffer.extend_from_slice(&raw_body);
+    body_url_buffer.extend_from_slice(&decoded_target.as_bytes());
+    if let Some(headers) = builder.headers_mut() {
+        *headers = hop_by_hop_header_remover(parts.headers.clone(), &state.hop_headers_list);
+    }
+    if let Some(v) = parts.headers.get(COOKIE) {
+        cookie_buffer.extend_from_slice(v.as_bytes());
+    }
+
+    if let Some(v) = parts.headers.get(REFERER) {
+        cookie_buffer.extend_from_slice(v.as_bytes());
+    }
+
+    if let Some(v) = parts.headers.get(USER_AGENT) {
+        cookie_buffer.extend_from_slice(v.as_bytes());
+    }
+    if aho_scan(&state, cookie_buffer) {
+        return Ok(Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(to_box_body("Blocked by WAF"))?);
+    }
+    if aho_scan(&state, body_url_buffer) {
+        return Ok(Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(to_box_body("Blocked by WAF"))?);
+    }
+
+    let proxy_req = builder.body(to_box_body(raw_body))?;
+
+    let res = timeout(Duration::from_secs(5), state.client.request(proxy_req)).await?;
+    match res {
+        Ok(res) => {
+            let (res_parts, res_body) = res.into_parts();
+
+            let boxed_res_body = res_body.map_err(|e| e).boxed();
+
+            Ok(Response::from_parts(res_parts, boxed_res_body))
+        }
+        Err(_) => {
+            let response = Response::builder()
+                .header("Content-Type", "text/html; charset=utf-8")
+                .status(StatusCode::GATEWAY_TIMEOUT)
+                .body(to_box_body(state.faillback.clone().as_bytes()))
+                .unwrap();
+            Ok(response)
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), GenericError> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    let listener = TcpListener::bind(addr).await?;
+    let target_url = "http://127.0.0.1:4000";
+    let state = Arc::new(AppState::new(target_url));
+
+    println!("Proxy listening on http://{}", addr);
+    let health_service_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let health_request = Request::builder()
+                .method(Method::GET)
+                .uri(health_service_state.health_url.clone())
+                .body(to_box_body(""))
+                .unwrap();
+            let is_up = timeout(
+                Duration::from_secs(5),
+                health_service_state.client.request(health_request),
+            )
+            .await
+            .is_ok();
+
+            if !is_up {
+                health_service_state
+                    .is_backend_up
+                    .store(false, Ordering::Relaxed);
+            } else if is_up {
+                health_service_state
+                    .is_backend_up
+                    .store(true, Ordering::Relaxed);
+            }
+
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let io = TokioIo::new(stream);
+        let main_loop_state = state.clone();
+        tokio::task::spawn(async move {
+            if let Err(err) = http1::Builder::new()
+                .serve_connection(
+                    io,
+                    service_fn(move |req| proxy_handler(req, main_loop_state.clone())),
+                )
+                .await
+            {
+                println!("Error serving connection: {:?}", err);
+            }
+        });
+    }
+}
+
+// // TODO : HTTPS Relsolution
