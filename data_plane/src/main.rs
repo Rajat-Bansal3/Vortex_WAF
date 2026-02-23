@@ -1,5 +1,6 @@
 mod ffi;
 mod proxy;
+use crate::ffi::c_scan_ffi;
 use crate::proxy::AppState;
 use bytes::BytesMut;
 use http_body_util::combinators::BoxBody;
@@ -63,8 +64,28 @@ async fn proxy_handler(
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .body(to_box_body("Backend is currently undergoing maintenance."))?);
     }
-    let (parts, body_stream) = req.into_parts();
-    let raw_body = body_stream.collect().await?.to_bytes();
+    let (parts, mut body_stream) = req.into_parts();
+    if state.check_body_size(&mut body_stream).await {
+        return Ok(Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .body(to_box_body("Body Size Is Greater Than Maximum Allowed"))?);
+    }
+    if state.check_header_len(&parts.headers) {
+        return Ok(Response::builder()
+            .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+            .body(to_box_body(
+                "Number of headers is more that maximum header list",
+            ))?);
+    }
+
+    if state.check_header_size(&parts.headers) {
+        return Ok(Response::builder()
+            .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+            .body(to_box_body(
+                "size of headers is more than maximum header size",
+            ))?);
+    }
+
     let target = format!(
         "{}{}",
         &state.target_url,
@@ -75,11 +96,10 @@ async fn proxy_handler(
             .unwrap_or("")
     );
     let mut builder = Request::builder().method(parts.method).uri(target.clone());
-    let mut body_url_buffer = BytesMut::new();
+
     let mut cookie_buffer = BytesMut::new();
     let decoded_target = urlencoding::decode(&target).unwrap_or_else(|_| target.as_str().into());
-    body_url_buffer.extend_from_slice(&raw_body);
-    body_url_buffer.extend_from_slice(&decoded_target.as_bytes());
+
     if let Some(headers) = builder.headers_mut() {
         *headers = hop_by_hop_header_remover(parts.headers.clone(), &state.hop_headers_list);
     }
@@ -94,15 +114,23 @@ async fn proxy_handler(
     if let Some(v) = parts.headers.get(USER_AGENT) {
         cookie_buffer.extend_from_slice(v.as_bytes());
     }
-    if aho_scan(&state, cookie_buffer) {
-        return Ok(Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(to_box_body("Blocked by WAF"))?);
+    cookie_buffer.extend_from_slice(decoded_target.as_bytes());
+    if c_scan_ffi(&cookie_buffer, cookie_buffer.len()) {
+        if aho_scan(&state, cookie_buffer) {
+            return Ok(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(to_box_body("Blocked by WAF"))?);
+        }
     }
-    if aho_scan(&state, body_url_buffer) {
-        return Ok(Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(to_box_body("Blocked by WAF"))?);
+    let mut body_url_buffer = BytesMut::new();
+    let raw_body = body_stream.collect().await?.to_bytes();
+    body_url_buffer.extend_from_slice(&raw_body);
+    if c_scan_ffi(&body_url_buffer, body_url_buffer.len()) {
+        if aho_scan(&state, body_url_buffer) {
+            return Ok(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(to_box_body("Blocked by WAF"))?);
+        }
     }
 
     let proxy_req = builder.body(to_box_body(raw_body))?;

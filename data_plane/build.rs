@@ -3,6 +3,7 @@ fn main() {
 
     cc::Build::new()
         .cpp(true)
-        .file(format!("{}/../accelerator/test.cpp", manifest_dir))
+        .file(format!("{}/../accelerator/scanner.cpp", manifest_dir))
+        .flag("-mavx")
         .compile("test.cpp")
 }
