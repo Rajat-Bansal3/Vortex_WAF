@@ -56,8 +56,23 @@ extern "C"
                 int lo = hex_value(data[r + 2]);
                 if (hi >= 0 && lo >= 0)
                 {
-                    c = (hi << 4) | lo;
-                    r += 2;
+                    uint8_t decoded = (uint8_t)((hi << 4) | lo);
+                    data[r] = decoded;
+                    memmove(data + r + 1, data + r + 3, len - (r + 3));
+                    len -= 2;
+                    c = data[r];
+                }
+            }
+            else if (c == '\\' && r + 5 < len && (data[r + 1] == 'u' || data[r + 1] == 'U'))
+            {
+                int v1 = hex_value(data[r + 2]);
+                int v2 = hex_value(data[r + 3]);
+                int v3 = hex_value(data[r + 4]);
+                int v4 = hex_value(data[r + 5]);
+                if (v1 >= 0 && v2 >= 0 && v3 >= 0 && v4 >= 0)
+                {
+                    c = (uint8_t)((v3 << 4) | v4);
+                    r += 5;
                 }
             }
             if (r + 1 < len && data[r] == '/' && data[r + 1] == '*')
@@ -70,11 +85,7 @@ extern "C"
                 if (r + 1 < len)
                     r += 1;
 
-                if (!last_was_space)
-                {
-                    data[w++] = 0x20;
-                    last_was_space = true;
-                }
+                c = 0x20;
                 continue;
             }
             if (c == '&')
@@ -115,6 +126,10 @@ extern "C"
             {
                 c += 32;
             }
+            if (c < 0x20 && c != 0x09 && c != 0x0A && c != 0x0D)
+            {
+                continue;
+            }
             if (c == 0x09 || c == 0x0A || c == 0x0D || c == 0x20)
             {
                 if (!last_was_space)
@@ -148,7 +163,6 @@ extern "C"
 
     int32_t c_fast_scan(uint8_t *data, size_t len)
     {
-        len = normalise_data(data, len);
         __m256i v_lt = _mm256_set1_epi8('<');
         __m256i v_gt = _mm256_set1_epi8('>');
         __m256i v_sq = _mm256_set1_epi8('\'');
@@ -158,13 +172,11 @@ extern "C"
         __m256i v_tilde = _mm256_set1_epi8('~');
         __m256i v_lparen = _mm256_set1_epi8('(');
         __m256i v_rparen = _mm256_set1_epi8(')');
+        __m256i v_lcurly = _mm256_set1_epi8('{');
+        __m256i v_per = _mm256_set1_epi8('%');
         __m256i v_bs = _mm256_set1_epi8('\\');
-        __m256i v_slash = _mm256_set1_epi8('/');
         __m256i v_eq = _mm256_set1_epi8('=');
-        __m256i v_dash = _mm256_set1_epi8('-');
         __m256i v_hash = _mm256_set1_epi8('#');
-        __m256i v_star = _mm256_set1_epi8('*');
-        __m256i v_dol = _mm256_set1_epi8('$');
         size_t j = 0;
 
         for (; j + 32 <= len; j += 32)
@@ -181,12 +193,10 @@ extern "C"
             cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_lparen));
             cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_rparen));
             cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_bs));
-            cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_slash));
             cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_eq));
-            cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_dash));
             cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_hash));
-            cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_star));
-            cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_dol));
+            cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_lcurly));
+            cmp = _mm256_or_si256(cmp, _mm256_cmpeq_epi8(chunk, v_per));
 
             if (_mm256_movemask_epi8(cmp) != 0)
             {
@@ -202,12 +212,11 @@ extern "C"
                 c == ';' || c == '`' ||
                 c == '~' ||
                 c == '(' || c == ')' ||
-                c == '\\' || c == '/' ||
+                c == '\\' ||
                 c == '=' ||
-                c == '-' ||
-                c == '#' ||
-                c == '*' ||
-                c == '$')
+                c == '{' ||
+                c == '%' ||
+                c == '#')
             {
                 return 1;
             }

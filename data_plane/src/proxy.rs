@@ -4,9 +4,13 @@ use std::{
 };
 
 use aho_corasick::AhoCorasick;
+use bytes::BytesMut;
 use http_body_util::{BodyExt, combinators::BoxBody};
-use hyper::body::{Bytes, Incoming};
 use hyper::header::*;
+use hyper::{
+    StatusCode,
+    body::{Bytes, Incoming},
+};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
 pub struct AppState {
@@ -72,6 +76,51 @@ impl AppState {
             "{\"id\":",
             "{{",
             "{%",
+            "${jndi:",
+            "jndi:ldap",
+            "jndi:rmi",
+            "jndi:dns",
+            "jndi:nis",
+            "jndi:iiop",
+            "jndi:corba",
+            "jndi:nds",
+            "jndi:http",
+            "jndi:ldaps",
+            "${",
+            "#{",
+            "*{",
+            "mvel:",
+            "ognl:",
+            "getruntime",
+            "getclass",
+            "getmethod",
+            "base64,",
+            "srcdoc=",
+            "onmouseover",
+            "onfocus",
+            "onscroll",
+            "onwheel",
+            "ontoggle",
+            "autofocus",
+            "prompt(",
+            "confirm(",
+            "settimeout(",
+            "setinterval(",
+            "atob(",
+            "btoa(",
+            "$gt",
+            "$ne",
+            "$in",
+            "$nin",
+            "$exists",
+            "$where",
+            "$elemMatch",
+            "/.env",
+            "/web-inf",
+            "/meta-inf",
+            "<?php",
+            "auto_prepend_file",
+            "allow_url_include",
         ];
         AppState {
             target_url: url.to_string(),
@@ -112,9 +161,9 @@ impl AppState {
     }
     pub fn check_header_len(&self, headers: &HeaderMap) -> bool {
         if headers.len() > self.max_header_list as usize {
-            false
-        } else {
             true
+        } else {
+            false
         }
     }
 
@@ -123,34 +172,34 @@ impl AppState {
         for (name, val) in headers.iter() {
             let size = name.as_str().as_bytes().len() + val.as_bytes().len() + 4;
             if size > self.max_header_size as usize {
-                return false;
+                return true;
             }
             total_size += size;
             if total_size > self.max_headers_size as usize {
-                return false;
+                return true;
             }
         }
-        true
+        false
     }
 
-    pub async fn check_body_size(&self, body: &mut Incoming) -> bool {
+    pub async fn check_body_size(&self, body: &mut Incoming) -> Result<Bytes, StatusCode> {
         let mut size: usize = 0;
-
+        let mut buf = BytesMut::new();
         while let Some(frame) = body.frame().await {
             let frame = match frame {
                 Ok(f) => f,
-                Err(_) => return false,
+                Err(_) => return Err(StatusCode::PAYLOAD_TOO_LARGE),
             };
 
             if let Some(data) = frame.data_ref() {
                 size = size.saturating_add(data.len());
 
                 if size > self.max_payload_size as usize {
-                    return false;
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
                 }
+                buf.extend_from_slice(data);
             }
         }
-
-        true
+        Ok(buf.freeze())
     }
 }

@@ -57,7 +57,9 @@ size_t normalise_data(uint8_t *data, size_t len)
             if (hi >= 0 && lo >= 0)
             {
                 c = (hi << 4) | lo;
+                data[r + 2] = c;
                 r += 2;
+                continue;
             }
         }
         if (r + 1 < len && data[r] == '/' && data[r + 1] == '*')
@@ -148,7 +150,6 @@ size_t normalise_data(uint8_t *data, size_t len)
 
 int32_t c_fast_scan_multi(uint8_t *data, size_t len)
 {
-    len = normalise_data(data, len);
     __m256i v_lt = _mm256_set1_epi8('<');
     __m256i v_gt = _mm256_set1_epi8('>');
     __m256i v_sq = _mm256_set1_epi8('\'');
@@ -302,6 +303,10 @@ int main()
     }
     {
         uint8_t buf[] = "%3Cscript%3E";
+        std::cout << c_fast_scan_multi(buf, sizeof(buf) - 1) << "\n"; // expected: 1
+    }
+    {
+        uint8_t buf[] = "%3C%3e%27%22%2f";
         std::cout << c_fast_scan_multi(buf, sizeof(buf) - 1) << "\n"; // expected: 1
     }
 

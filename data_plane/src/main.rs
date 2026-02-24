@@ -1,6 +1,6 @@
 mod ffi;
 mod proxy;
-use crate::ffi::c_scan_ffi;
+use crate::ffi::{c_scan_ffi, normalise_buffer};
 use crate::proxy::AppState;
 use bytes::BytesMut;
 use http_body_util::combinators::BoxBody;
@@ -65,11 +65,19 @@ async fn proxy_handler(
             .body(to_box_body("Backend is currently undergoing maintenance."))?);
     }
     let (parts, mut body_stream) = req.into_parts();
-    if state.check_body_size(&mut body_stream).await {
-        return Ok(Response::builder()
-            .status(StatusCode::PAYLOAD_TOO_LARGE)
-            .body(to_box_body("Body Size Is Greater Than Maximum Allowed"))?);
-    }
+    // if state.check_body_size(&mut body_stream).await {
+    //     return Ok(Response::builder()
+    //         .status(StatusCode::PAYLOAD_TOO_LARGE)
+    //         .body(to_box_body("Body Size Is Greater Than Maximum Allowed"))?);
+    // }
+    let raw_body = match state.check_body_size(&mut body_stream).await {
+        Ok(b) => b,
+        Err(code) => {
+            return Ok(Response::builder()
+                .status(code)
+                .body(to_box_body("Body Size Is Greater Than Maximum Allowed"))?);
+        }
+    };
     if state.check_header_len(&parts.headers) {
         return Ok(Response::builder()
             .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
@@ -96,7 +104,22 @@ async fn proxy_handler(
             .unwrap_or("")
     );
     let mut builder = Request::builder().method(parts.method).uri(target.clone());
+    let mut header_buffer = BytesMut::new();
 
+    for (name, value) in parts.headers.iter() {
+        header_buffer.extend_from_slice(name.as_str().as_bytes());
+        header_buffer.extend_from_slice(b":");
+        header_buffer.extend_from_slice(value.as_bytes());
+        header_buffer.extend_from_slice(b"\n");
+    }
+    let h_buffer = normalise_buffer(&mut header_buffer);
+    if c_scan_ffi(&h_buffer) {
+        if aho_scan(&state, h_buffer) {
+            return Ok(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(to_box_body("Blocked by WAF"))?);
+        }
+    }
     let mut cookie_buffer = BytesMut::new();
     let decoded_target = urlencoding::decode(&target).unwrap_or_else(|_| target.as_str().into());
 
@@ -115,18 +138,20 @@ async fn proxy_handler(
         cookie_buffer.extend_from_slice(v.as_bytes());
     }
     cookie_buffer.extend_from_slice(decoded_target.as_bytes());
-    if c_scan_ffi(&cookie_buffer, cookie_buffer.len()) {
-        if aho_scan(&state, cookie_buffer) {
+    let c_buffer = normalise_buffer(&mut cookie_buffer);
+    if c_scan_ffi(&c_buffer) {
+        if aho_scan(&state, c_buffer) {
             return Ok(Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(to_box_body("Blocked by WAF"))?);
         }
     }
     let mut body_url_buffer = BytesMut::new();
-    let raw_body = body_stream.collect().await?.to_bytes();
     body_url_buffer.extend_from_slice(&raw_body);
-    if c_scan_ffi(&body_url_buffer, body_url_buffer.len()) {
-        if aho_scan(&state, body_url_buffer) {
+    let mut b_buffer = normalise_buffer(&mut body_url_buffer);
+    println!("{:?}", String::from_utf8_lossy(b_buffer));
+    if c_scan_ffi(&mut b_buffer) {
+        if aho_scan(&state, b_buffer) {
             return Ok(Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(to_box_body("Blocked by WAF"))?);
