@@ -4,6 +4,7 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .file(format!("{}/../accelerator/scanner.cpp", manifest_dir))
-        .flag("-mavx")
-        .compile("test.cpp")
+        .flag("-O3")
+        .flag("-march=haswell")
+        .compile("scanner.cpp")
 }
