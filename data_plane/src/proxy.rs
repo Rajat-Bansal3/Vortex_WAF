@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering},
     },
 };
 
@@ -16,7 +16,63 @@ use hyper::{
     body::{Bytes, Incoming},
 };
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use quanta::Clock;
 use redis::AsyncCommands;
+
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Registry;
+use prometheus_client::{
+    encoding::{EncodeLabelSet, EncodeLabelValue},
+    metrics::histogram::Histogram,
+};
+use std::sync::atomic::AtomicU64;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ProxyLabels {
+    pub method: String,
+    pub status: u16,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct SecurityLabels {
+    pub threat_type: ThreatType,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum ThreatType {
+    SecurityViolation,
+    Timeout,
+    BackendDown,
+    PayloadTooLarge,
+    HeaderOverflow,
+}
+#[derive(Debug)]
+pub struct Metrics {
+    // --- 1. Traffic & Throughput (The Basics) ---
+    pub http_requests_total: Family<ProxyLabels, Counter>,
+    pub active_connections: Gauge<i64, AtomicI64>,
+
+    // --- 2. Security & Threat Intel (The "WAF" part) ---
+    pub security_violations_total: Family<SecurityLabels, Counter>,
+    pub pattern_count: Gauge<u64, AtomicU64>,
+
+    // --- 3. Latency & Performance (The "Blame" metrics) ---
+    // Must-Have: Measures time spent ONLY in your WAF logic (FFI + Aho-Corasick)
+    pub waf_processing_duration_seconds: Family<SecurityLabels, Histogram>,
+
+    // Must-Have: Measures time spent waiting for the backend
+    pub backend_response_duration_seconds: Family<ProxyLabels, Histogram>,
+
+    // --- 4. Reliability & Upstream Health ---
+    pub backend_status: Gauge<u64, AtomicU64>, // 1 for UP, 0 for DOWN
+
+    // --- 5. Saturation & Resource Usage ---
+    pub request_size_bytes: Histogram, // Must-Have: Identify large payload attacks
+    pub scanner_memory_usage_bytes: Gauge<u64, AtomicU64>, // Good-to-Have: AC scanners can be huge
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub target_url: String,
@@ -36,6 +92,9 @@ pub struct AppState {
 
     pub is_backend_up: Arc<AtomicBool>,
     pub faillback: Arc<&'static str>,
+    pub metrics: Arc<Metrics>,
+    pub registry: Arc<Registry>,
+    pub clock: Arc<Clock>,
 }
 impl AppState {
     pub fn new(url: &str) -> Self {
@@ -132,19 +191,94 @@ impl AppState {
             "auto_prepend_file".to_string(),
             "allow_url_include".to_string(),
         ];
+        let mut registry = Registry::default();
+
+        let metrics = Metrics {
+            http_requests_total: Family::<ProxyLabels, Counter>::default(),
+            security_violations_total: Family::<SecurityLabels, Counter>::default(),
+            backend_status: Gauge::<u64, AtomicU64>::default(),
+            pattern_count: Gauge::<u64, AtomicU64>::default(),
+
+            active_connections: Gauge::<i64, AtomicI64>::default(),
+            waf_processing_duration_seconds:
+                Family::<SecurityLabels, Histogram>::new_with_constructor(|| {
+                    Histogram::new([0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05])
+                }),
+            backend_response_duration_seconds:
+                Family::<ProxyLabels, Histogram>::new_with_constructor(|| {
+                    Histogram::new([0.005, 0.01, 0.025, 0.05, 0.1, 0.3, 0.5, 1.0, 3.0])
+                }),
+            request_size_bytes: Histogram::new([
+                512.0,
+                1_024.0,
+                4_096.0,
+                16_384.0,
+                65_536.0,
+                262_144.0,
+                1_048_576.0,
+            ]),
+            scanner_memory_usage_bytes: Gauge::<u64, AtomicU64>::default(),
+        };
+        registry.register(
+            "proxy_http_requests",
+            "Total requests handled",
+            metrics.http_requests_total.clone(),
+        );
+
+        registry.register(
+            "proxy_security_violations",
+            "Detected attacks",
+            metrics.security_violations_total.clone(),
+        );
+
+        registry.register(
+            "proxy_backend_up",
+            "Backend health status",
+            metrics.backend_status.clone(),
+        );
+
+        registry.register(
+            "proxy_patterns_active",
+            "Number of WAF rules loaded",
+            metrics.pattern_count.clone(),
+        );
+
+        registry.register(
+            "proxy_active_connections",
+            "Current active connections",
+            metrics.active_connections.clone(),
+        );
+
+        registry.register(
+            "proxy_waf_processing_seconds",
+            "Time spent inside WAF inspection",
+            metrics.waf_processing_duration_seconds.clone(),
+        );
+
+        registry.register(
+            "proxy_backend_response_seconds",
+            "Time waiting for backend response",
+            metrics.backend_response_duration_seconds.clone(),
+        );
+
+        registry.register(
+            "proxy_request_size_bytes",
+            "HTTP request payload size",
+            metrics.request_size_bytes.clone(),
+        );
+
+        registry.register(
+            "proxy_scanner_memory_bytes",
+            "Memory usage of Aho-Corasick scanners",
+            metrics.scanner_memory_usage_bytes.clone(),
+        );
+        metrics.pattern_count.set(patterns.len() as u64);
         AppState {
-            patterns: ArcSwap::from_pointee(Vec::from(&patterns)),
-            target_url: url.to_string(),
             client: Client::builder(TokioExecutor::new()).build_http(),
-            hop_headers_list: ArcSwap::from_pointee(HashSet::from([
-                CONNECTION,
-                TRANSFER_ENCODING,
-                TE,
-                TRAILER,
-                UPGRADE,
-                PROXY_AUTHORIZATION,
-                PROXY_AUTHENTICATE,
-            ])),
+            target_url: url.to_string(),
+            health_url: format!("{}/health", url),
+
+            patterns: ArcSwap::from_pointee(Vec::from(&patterns)),
             scanner: ArcSwap::new(
                 AhoCorasick::builder()
                     .ascii_case_insensitive(true)
@@ -163,12 +297,27 @@ impl AppState {
     </html>
     "#,
             ),
-            is_backend_up: Arc::new(AtomicBool::new(false)),
-            health_url: format!("{}/health", url),
+            // to change
+            hop_headers_list: ArcSwap::from_pointee(HashSet::from([
+                CONNECTION,
+                TRANSFER_ENCODING,
+                TE,
+                TRAILER,
+                UPGRADE,
+                PROXY_AUTHORIZATION,
+                PROXY_AUTHENTICATE,
+            ])),
+            // done
             max_header_list: AtomicU8::from(200),
             max_header_size: AtomicU32::from(8 * 1024),
             max_headers_size: AtomicU32::from(16 * 1024),
             max_payload_size: AtomicU32::from(10 * 1024 * 1024),
+
+            is_backend_up: Arc::new(AtomicBool::new(false)),
+
+            registry: Arc::new(registry),
+            metrics: Arc::new(metrics),
+            clock: Arc::new(Clock::new()),
         }
     }
     pub fn check_header_len(&self, headers: &HeaderMap) -> bool {

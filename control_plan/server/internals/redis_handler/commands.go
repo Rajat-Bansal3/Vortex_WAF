@@ -17,7 +17,14 @@ func NewHandler(rdb *redis.Client) *Handler {
 
 func (h *Handler) SetValue(set string, key string, value string) error {
     ctx := context.Background()
-    return h.Redis.HSet(ctx, set, key, value).Err()
+
+    _ , err := h.Redis.HSet(ctx, set, key, value).Result()
+    if err != nil {
+        return err
+    }
+        _ = h.Redis.Publish(ctx, set, fmt.Sprintf("SET %s", key))
+
+    return nil
 }
 
 func (h *Handler) GetValue(set string, key string) (string, error) {
@@ -41,7 +48,27 @@ func (h *Handler) GetAllValues(set string) (map[string]string, error) {
     }
     return value, nil
 }
-func (h *Handler) DeleteValue(set, key string) error {
+func (h *Handler) UpdateValue(set string, key string, value string) error {
+	ctx := context.Background()
+
+	exists, err := h.Redis.HExists(ctx, set, key).Result()
+	if err != nil {
+		return err
+	}
+
+	if !exists {
+		return fmt.Errorf("field %s does not exist in hash %s", key, set)
+	}
+
+	if err := h.Redis.HSet(ctx, set, key, value).Err(); err != nil {
+		return err
+	}
+
+	_ = h.Redis.Publish(ctx, set, fmt.Sprintf("UPDATE %s", key))
+
+	return nil
+}
+func (h *Handler) DeleteValue(set string, key string) error {
 	ctx := context.Background()
 
 	isDeleted, err := h.Redis.HDel(ctx, set, key).Result()
@@ -52,6 +79,28 @@ func (h *Handler) DeleteValue(set, key string) error {
 	if isDeleted == 0 {
 		return fmt.Errorf("field %s does not exist in hash %s", key, set)
 	}
+
+    h.Redis.Publish(ctx , set , fmt.Sprintf("DEL %s",key))
+
+	return nil
+}
+
+func (h *Handler) SetNewPatterns(set string, patterns []interface{}) error {
+	ctx := context.Background()
+
+	pipe := h.Redis.TxPipeline()
+
+	pipe.Del(ctx, set)
+
+	if len(patterns) > 0 {
+		pipe.RPush(ctx, set, patterns...)
+	}
+
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+
+	_ = h.Redis.Publish(ctx, set, "SET_ALL")
 
 	return nil
 }

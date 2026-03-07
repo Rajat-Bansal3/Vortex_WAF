@@ -16,6 +16,8 @@ rustls-pemfile = "2.2.0"
 redis = { version = "1.0.4", features = ["tokio-comp"] }
 arc-swap = "1.8.2"
 futures-util = "0.3.32"
+prometheus-client = "0.24.0"
+quanta = "0.12.6"
 
 [build-dependencies]
 cc = "1.2.56"

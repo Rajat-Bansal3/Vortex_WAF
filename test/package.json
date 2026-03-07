@@ -10,7 +10,9 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "cluster": "^0.7.7",
     "express": "^5.2.1",
+    "http": "^0.0.1-security",
     "morgan": "^1.10.1"
   }
 }
