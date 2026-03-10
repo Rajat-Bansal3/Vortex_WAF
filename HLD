@@ -1,0 +1,51 @@
+```mermaid
+flowchart TD
+
+subgraph Control_Plane ["Control Plane: Configuration Lifecycle"]
+
+    Admin(("Admin Dashboard")) -->|"1. Update Rules"| GoCP["Go Control Plane"]
+    GoCP -->|"2. Validate & Store"| Redis[("Redis Backplane")]
+end
+
+Redis -.->|"3. Broadcast Update"| RustDP
+
+subgraph Rust_Data_Plane ["Data Plane: Rust L7 Proxy"]
+
+    User(("Client Request")) --> Proxy["L7 Proxy Handler"]
+
+    subgraph Memory_Mgmt ["Lock-Free State Management"]
+        RustDP["Config Watcher"] -->|"4. Recompile"| NewRules["New Ruleset"]
+        NewRules -->|"5. Atomic Swap"| ASwap{"Arc-Swap Ptr"}
+    end
+
+    Proxy -->|"Read Pointer"| ASwap
+    ASwap -->|"Buffer Access"| Buffer["Contiguous Memory Buffer"]
+
+end
+
+subgraph Accelerator ["Inspection Engine: C++ SIMD"]
+
+    Buffer -->|"6. FFI Call"| SIMD["Tier 1: AVX2 Heuristic Filter"]
+
+    SIMD -->|"Suspicious"| AC["Tier 2: Aho-Corasick Deep Scan"]
+    SIMD -->|"Clean"| Upstream(("Backend Server"))
+
+    AC -->|"Malicious"| Block["403 Forbidden / Drop"]
+    AC -->|"False Positive"| Upstream
+
+end
+
+style Admin fill:#e1f5fe,stroke:#01579b
+style GoCP fill:#e1f5fe,stroke:#01579b
+
+style Rust_Data_Plane fill:#fff3e0,stroke:#e65100
+style Accelerator fill:#fce4ec,stroke:#880e4f
+
+style ASwap fill:#fff176,stroke:#fbc02d,stroke-width:2px
+
+style SIMD fill:#2d3436,color:#ffffff,stroke:#00cec9
+style AC fill:#2d3436,color:#ffffff,stroke:#d63031
+
+style Upstream fill:#4caf50,color:#ffffff
+style Block fill:#f44336,color:#ffffff
+```

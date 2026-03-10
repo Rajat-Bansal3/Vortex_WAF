@@ -45,40 +45,6 @@ To support high-concurrency environments, VortexWAF implements a zero-downtime c
 
 ---
 
-## Deployment Guide
-
-### Prerequisites
-
-* Rust Toolchain (Stable/Nightly)
-* Go 1.21+
-* C++ Compiler (GCC/Clang with AVX2 support)
-* Docker and Docker Compose
-
-### Execution Sequence
-
-1. **Infrastructure Layer:**
-Initialize the Redis backplane and observability stack:
-```bash
-cd infra/compose && docker-compose up -d
-
-```
-
-
-2. **Control Plane:**
-Start the rule management server:
-```bash
-cd control_plane/server && go run main.go
-
-```
-
-
-3. **Data Plane:**
-Compile and run the Rust proxy in release mode for maximum performance:
-```bash
-cd data_plane && cargo run --release
-```
----
-
 ## Observability and Performance Monitoring
 
 VortexWAF exports granular Prometheus metrics to quantify the computational cost of security inspection:
